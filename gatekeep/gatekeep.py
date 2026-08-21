@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """gatekeep — the two hook mechanics worth keeping from procoder, without the binary.
 
-Three entry points, one file, no dependencies beyond Python 3.8 and whatever
-formatters your project already pins:
+Three entry points, one file, no dependencies beyond a Python 3 interpreter
+and whatever formatters your project already pins. Tested on 3.11; nothing
+here uses syntax or stdlib newer than 3.8, though no 3.8 interpreter was
+available to prove that by running it.
 
     gatekeep.py post-write     PostToolUse (Write|Edit) — hand the agent the
                                formatted result; never touch the file
@@ -27,6 +29,7 @@ import fnmatch
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -70,9 +73,43 @@ DEFAULTS = {
 CONFIG_NAME = ".claude/gatekeep.json"
 
 
+# The allowed shape of every key, checked before it can reach the code that
+# uses it. Without this a hand-edited `{"max_file_mb": null}` reached
+# `int(None)` inside the gate and took the hook down with a traceback — and a
+# hook that crashes the host is worse than one that ignores a typo. Strings
+# are rejected rather than coerced: `"local_bin_first": "false"` is truthy in
+# Python, so quietly accepting it would turn the one documented security knob
+# into the opposite of what the reader wrote.
+CONFIG_SCHEMA = {
+    "max_file_mb": (
+        "a positive number",
+        lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0,
+    ),
+    "missing_tool": ('"warn" or "block"', lambda v: v in ("warn", "block")),
+    "commit_gate": (
+        '"block", "report" or "off"',
+        lambda v: v in ("block", "report", "off"),
+    ),
+    "local_bin_first": ("true or false", lambda v: isinstance(v, bool)),
+    "skip_paths": (
+        "a list of strings",
+        lambda v: isinstance(v, list) and all(isinstance(p, str) for p in v),
+    ),
+    "max_inline_bytes": (
+        "a positive integer",
+        lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0,
+    ),
+    "tool_timeout": (
+        "a positive number",
+        lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0,
+    ),
+}
+
+
 def load_config(root: Path) -> dict:
     """Read .claude/gatekeep.json over the defaults. A malformed file is a
-    real state the user must hear about, not a silent fallback to defaults."""
+    real state the user must hear about, not a silent fallback to defaults —
+    and never a reason for the hook to fail the host."""
     cfg = dict(DEFAULTS)
     path = root / CONFIG_NAME
     try:
@@ -84,10 +121,23 @@ def load_config(root: Path) -> dict:
     except json.JSONDecodeError as exc:
         warn(f"{CONFIG_NAME} is not valid JSON ({exc}) — using defaults")
         return cfg
+    if not isinstance(loaded, dict):
+        warn(f"{CONFIG_NAME} is not a JSON object — using defaults")
+        return cfg
     unknown = set(loaded) - set(DEFAULTS)
     if unknown:
         warn(f"{CONFIG_NAME}: ignoring unknown key(s) {', '.join(sorted(unknown))}")
-    cfg.update({k: v for k, v in loaded.items() if k in DEFAULTS})
+    for key, value in loaded.items():
+        if key not in DEFAULTS:
+            continue
+        want, ok = CONFIG_SCHEMA[key]
+        if not ok(value):
+            warn(
+                f"{CONFIG_NAME}: {key} must be {want}, got {value!r} — "
+                f"keeping the default {DEFAULTS[key]!r}"
+            )
+            continue
+        cfg[key] = value
     return cfg
 
 
@@ -168,12 +218,6 @@ SWIFTFORMAT = Formatter(
     ["swiftformat", "stdin", "--stdinpath", "{file}", "--quiet"],
     "brew install swiftformat",
 )
-DART = Formatter(
-    "dart",
-    "file_stdout",
-    ["dart", "format", "--output", "show", "{file}"],
-    "brew install dart-sdk  (or: https://dart.dev/get-dart)",
-)
 CSHARPIER = Formatter(
     "csharpier",
     "stdin",
@@ -218,14 +262,23 @@ BY_EXTENSION = {
     ".kt": KTFMT,
     ".kts": KTFMT,
     ".swift": SWIFTFORMAT,
-    ".dart": DART,
     ".cs": CSHARPIER,
 }
 
 # Ruby is a deliberate gap: rubocop has no clean source-to-stdout mode, and a
 # half-wired formatter that silently does nothing is worse than a named hole.
 # Wire it here if you need it.
-UNWIRED = {".rb": "rubocop has no clean stdout mode — not wired"}
+UNWIRED = {
+    ".rb": "rubocop has no clean source-to-stdout mode — not wired",
+    # `dart format --output show` writes the formatted source to stdout AND
+    # appends "Formatted 1 file (0 changed) in 0.00 seconds." after it. That
+    # makes `clean` unreachable for every .dart file, and the text handed back
+    # as "the formatted result" ends in a line that is not code — which the
+    # agent is told to write to the file. A named hole beats confident garbage.
+    # `--summary none` may fix it; nobody has verified that here, so it stays
+    # unwired until someone does.
+    ".dart": "dart format --output show appends a summary line to stdout — not wired",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +312,10 @@ JUNK_DIRS = {
     ".terraform",
 }
 
-CONFLICT = re.compile(rb"^(<{7}|={7}|>{7})(\s|$)")
+# The fourth marker is the diff3/zdiff3 common-ancestor line. Without it a
+# repository on `merge.conflictStyle = diff3` had its ||||||| lines reported as
+# ordinary content.
+CONFLICT = re.compile(rb"^(<{7}|={7}|>{7}|\|{7})(\s|$)")
 
 
 # ---------------------------------------------------------------------------
@@ -298,15 +354,46 @@ def run(
     timeout: int = 30,
 ) -> subprocess.CompletedProcess:
     """One subprocess, no shell, always bounded. Every tool call goes through
-    here so there is exactly one place a shell could have crept in."""
-    return subprocess.run(
+    here so there is exactly one place a shell could have crept in.
+
+    The child gets its own process group so a timeout can kill what it started
+    too. subprocess.run's own timeout kills only the direct child, so a wrapper
+    script that had spawned something slow left that descendant running — once
+    per timeout, for the life of a long session.
+    """
+    kwargs: dict = {}
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(  # noqa: S603 - argv list, never a shell
         list(argv),
         cwd=str(cwd) if cwd else None,
-        input=stdin,
+        stdin=subprocess.PIPE if stdin is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        timeout=timeout,
+        **kwargs,
     )
+    try:
+        out, err = proc.communicate(input=stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Kill the child and anything it started. Best effort throughout: a
+    process that is already gone is the outcome we wanted."""
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except (ProcessLookupError, OSError):
+        pass
 
 
 def repo_root(start: Path) -> Path:
@@ -338,9 +425,29 @@ def is_binary(data: bytes) -> bool:
 
 
 def skipped(rel: str, patterns: Iterable[str]) -> bool:
-    return any(
-        fnmatch.fnmatch(rel, pat) or rel.startswith(pat.rstrip("*")) for pat in patterns
-    )
+    """Whether a repo-relative path is out of the gate's scope.
+
+    A pattern matches the path itself, or names a directory containing it — so
+    both "vendor" and "vendor/*" mean the vendor tree. The previous version
+    also did a bare `rel.startswith(pat.rstrip("*"))`, which made `*.min.js`
+    additionally mean "starts with .min.js", and which — when the config held a
+    string instead of a list — matched paths against the pattern's individual
+    characters and dropped them from every check without a word. The config
+    schema now rejects that string, and this no longer guesses.
+    """
+    for pat in patterns:
+        if not pat:
+            continue
+        if fnmatch.fnmatch(rel, pat):
+            return True
+        stem = pat.rstrip("/*")
+        if (
+            stem
+            and not any(ch in stem for ch in "*?[")
+            and (rel == stem or rel.startswith(stem + "/"))
+        ):
+            return True
+    return False
 
 
 def staged_files(root: Path) -> list[str]:
@@ -437,6 +544,23 @@ def check_format(path: Path, root: Path, cfg: dict) -> FormatResult:
 
     if proc.stdout == source:
         return FormatResult("clean", fmt.name, "", "")
+
+    # Every wired formatter emits LF. On a CRLF checkout that makes EVERY file
+    # of a wired language differ from its formatted form, forever — and the
+    # difference is the line endings, not the code. Telling someone to "run
+    # gofmt on it" there is advice that converts their line endings and does
+    # not touch what they were actually asked to fix, so this is its own
+    # verdict with its own remedy.
+    if b"\r\n" in source and proc.stdout == source.replace(b"\r\n", b"\n"):
+        return FormatResult(
+            "crlf",
+            fmt.name,
+            "",
+            f"the file is formatted, but has CRLF line endings and {fmt.name} emits LF — "
+            "fix the checkout (`git config core.autocrlf` / a `.gitattributes` `text eol=` rule) "
+            "rather than reformatting the file",
+        )
+
     return FormatResult(
         "unformatted", fmt.name, proc.stdout.decode("utf-8", "replace"), ""
     )
@@ -598,6 +722,7 @@ class Gate(NamedTuple):
     unformatted: int
     unchecked: int
     out_of_scope: int
+    crlf: int = 0
 
     @property
     def blocking(self) -> list[Finding]:
@@ -606,7 +731,8 @@ class Gate(NamedTuple):
     def summary(self) -> str:
         return (
             f"gatekeep: {self.clean} clean, {self.unformatted} unformatted, "
-            f"{self.unchecked} NOT checked, {self.out_of_scope} out of scope, "
+            f"{self.unchecked} NOT checked, {self.crlf} CRLF, "
+            f"{self.out_of_scope} out of scope, "
             f"{len(self.findings)} finding(s) ({len(self.blocking)} blocking)"
         )
 
@@ -614,7 +740,7 @@ class Gate(NamedTuple):
 def gate(paths: Sequence[str], root: Path, cfg: dict, *, with_secrets: bool) -> Gate:
     in_scope = [p for p in paths if not skipped(p, cfg["skip_paths"])]
     findings: list[Finding] = []
-    clean = unformatted = unchecked = out_of_scope = 0
+    clean = unformatted = unchecked = out_of_scope = crlf = 0
     block_unchecked = cfg["missing_tool"] == "block"
 
     for rel in in_scope:
@@ -631,6 +757,13 @@ def gate(paths: Sequence[str], root: Path, cfg: dict, *, with_secrets: bool) -> 
             findings.append(
                 Finding(rel, 0, f"not formatted — run `{res.tool}` on it", True)
             )
+        elif res.verdict == "crlf":
+            # Reported, never blocking. On a CRLF checkout this fires for every
+            # file of a wired language at once, and a gate that denies every
+            # commit on a whole team's line-ending setting is a gate that gets
+            # switched off by lunchtime. The message names the real fix.
+            crlf += 1
+            findings.append(Finding(rel, 0, res.reason, False))
         else:
             unchecked += 1
             findings.append(
@@ -640,7 +773,7 @@ def gate(paths: Sequence[str], root: Path, cfg: dict, *, with_secrets: bool) -> 
     findings.extend(check_hygiene(in_scope, root, cfg))
     if with_secrets:
         findings.extend(check_secrets(in_scope, root, cfg))
-    return Gate(findings, clean, unformatted, unchecked, out_of_scope)
+    return Gate(findings, clean, unformatted, unchecked, out_of_scope, crlf)
 
 
 # ---------------------------------------------------------------------------
@@ -665,7 +798,7 @@ def cmd_post_write(payload: dict) -> int:
     """Hand the agent the formatted result and the findings for the file it
     just wrote. Returns 0 on every path: a broken hook must not break the
     session."""
-    file_path = (payload.get("tool_input") or {}).get("file_path") or ""
+    file_path = payload_str(payload, "tool_input", "file_path")
     if not file_path:
         return 0
     path = Path(file_path)
@@ -710,6 +843,8 @@ def cmd_post_write(payload: dict) -> int:
                 "this file — review it and write it to the file (the file itself was NOT modified):\n\n"
                 + res.formatted
             )
+    elif res.verdict == "crlf":
+        parts.append(f"gatekeep [format]: {rel} — {res.reason}")
     elif res.verdict == "unchecked":
         # Never let "could not check" read as clean.
         parts.append(f"gatekeep [format]: {rel} was NOT checked — {res.reason}")
@@ -755,14 +890,90 @@ GIT_VALUE_OPTS = {
 # and skipping it on something that was costs the whole point.
 COMMIT_FALLBACK_RE = re.compile(r"\bgit\b.*\bcommit\b")
 
+# Shell operators that end one command and begin another. Splitting on these is
+# what makes the difference between `git commit` and `docker run img git commit`
+# — the second is somebody else's git, inside a container, and gating the host
+# repository on it is wrong.
+SEGMENT_SEPARATORS = {";", "&&", "||", "|", "&", "\n"}
+
+# Wrappers that run the command after them. `sudo git commit` and
+# `env FOO=1 git commit` are still commits; `docker run img git commit` is not,
+# because docker is not in this set.
+COMMAND_WRAPPERS = {"sudo", "doas", "env", "command", "nice", "ionice", "time", "exec"}
+
+# Punctuation shlex leaves attached to a token when the shell would have eaten
+# it: `(git commit)` tokenises as `(git`, and a basename check against "git"
+# misses it entirely, so the gate produced no decision at all.
+TOKEN_EDGE_CHARS = "()[]{}`$'\""
+
+# The spellings of the git program itself.
+GIT_NAMES = {"git", "git.exe", "git.cmd", "git.bat"}
+
 
 def _tokens(command: str) -> Optional[list[str]]:
     import shlex
 
     try:
-        return shlex.split(command)
+        return shlex.split(command, comments=False)
     except ValueError:
         return None
+
+
+def _segments(tokens: Sequence[str]) -> list[list[str]]:
+    """Split a tokenised command line into the individual commands it runs."""
+    out: list[list[str]] = [[]]
+    for token in tokens:
+        if token in SEGMENT_SEPARATORS:
+            out.append([])
+            continue
+        out[-1].append(token)
+    return [seg for seg in out if seg]
+
+
+def _commit_args(segment: Sequence[str]) -> Optional[list[str]]:
+    """If this one command is a `git commit`, return the arguments that belong
+    to it — the tokens after the `commit` subcommand, and nothing else.
+
+    Returning the arguments rather than a bool is what fixes the bypass: the
+    caller has to ask about *this commit's* flags. Scanning the whole line for
+    `-n` meant `git log -n 5 && git commit -m x` reported a deliberate
+    --no-verify for a commit that carried no such flag, and the gate skipped a
+    dirty tree while claiming the bypass was intentional.
+    """
+    i = 0
+    # leading `VAR=value` assignments and wrapper commands
+    while i < len(segment):
+        token = segment[i]
+        if (
+            "=" in token
+            and not token.startswith("-")
+            and token.split("=", 1)[0].isidentifier()
+        ):
+            i += 1
+            continue
+        if os.path.basename(token.strip(TOKEN_EDGE_CHARS)) in COMMAND_WRAPPERS:
+            i += 1
+            continue
+        break
+    if i >= len(segment):
+        return None
+    # git must be the command this segment actually runs, not an argument to
+    # something else further along it
+    if os.path.basename(segment[i].strip(TOKEN_EDGE_CHARS)) not in GIT_NAMES:
+        return None
+    j = i + 1
+    while j < len(segment):
+        arg = segment[j]
+        if arg in GIT_VALUE_OPTS:
+            j += 2
+            continue
+        if arg.startswith("-"):
+            j += 1
+            continue
+        break
+    if j >= len(segment) or segment[j].strip(TOKEN_EDGE_CHARS) != "commit":
+        return None
+    return list(segment[j + 1 :])
 
 
 def is_git_commit(command: str) -> bool:
@@ -770,30 +981,30 @@ def is_git_commit(command: str) -> bool:
     tokens = _tokens(command)
     if tokens is None:
         return bool(COMMIT_FALLBACK_RE.search(command))
-    for i, token in enumerate(tokens):
-        if os.path.basename(token) != "git":
-            continue
-        j = i + 1
-        while j < len(tokens):
-            arg = tokens[j]
-            if arg in GIT_VALUE_OPTS:
-                j += 2
-                continue
-            if arg.startswith("-"):
-                j += 1
-                continue
-            break
-        if j < len(tokens) and tokens[j] == "commit":
-            return True
-    return False
+    return any(_commit_args(seg) is not None for seg in _segments(tokens))
 
 
 def has_no_verify(command: str) -> bool:
-    """True when the commit was told to skip verification deliberately."""
+    """True when a `git commit` in this command line was itself told to skip
+    verification. Only that commit's own arguments are consulted."""
     tokens = _tokens(command)
     if tokens is None:
+        # Cannot tell which invocation owns the flag, so require the
+        # unambiguous spelling before believing a bypass was asked for.
         return "--no-verify" in command
-    return any(t in ("--no-verify", "-n") for t in tokens)
+    for seg in _segments(tokens):
+        args = _commit_args(seg)
+        if args is None:
+            continue
+        # Exactly these two spellings. A bundled cluster like `-nm` also means
+        # no-verify, but `-uno` (--untracked-files=no) contains an n and does
+        # not, and no table of git's short flags is worth maintaining here.
+        # Missing a bundled -n runs the gate on a commit that asked to skip it,
+        # which is the harmless direction; guessing the other way skips a check
+        # nobody asked to skip.
+        if any(arg in ("--no-verify", "-n") for arg in args):
+            return True
+    return False
 
 
 def decide(decision: str, reason: str) -> None:
@@ -817,11 +1028,11 @@ def cmd_pre_bash(payload: dict) -> int:
     than gate it."""
     if payload.get("tool_name") != "Bash":
         return 0
-    command = (payload.get("tool_input") or {}).get("command") or ""
+    command = payload_str(payload, "tool_input", "command")
     if not command or not is_git_commit(command):
         return 0
 
-    cwd = Path(payload.get("cwd") or os.getcwd())
+    cwd = Path(payload_str(payload, "cwd") or os.getcwd())
     root = repo_root(cwd)
     cfg = load_config(root)
     if cfg["commit_gate"] == "off":
@@ -866,12 +1077,23 @@ def cmd_check(argv: Sequence[str]) -> int:
     cfg = load_config(root)
 
     if named:
+        # A named path is made repo-relative, and one that does not live in
+        # this repository is refused rather than kept verbatim. Keeping it meant
+        # `root / rel` with an absolute rel — which pathlib resolves to the
+        # absolute path, discarding root — so `check /etc/hosts` read and
+        # scanned a file outside the repository the gate is supposed to cover.
         paths = []
         for a in named:
             try:
                 paths.append(str(Path(a).resolve().relative_to(root.resolve())))
             except ValueError:
-                paths.append(a)
+                print(
+                    f"gatekeep: {a} is not inside {root} — the gate only judges "
+                    "this repository, so it was NOT checked",
+                    file=sys.stderr,
+                )
+        if not paths:
+            return 2
     elif use_staged:
         paths = staged_files(root)
     else:
@@ -889,6 +1111,19 @@ def cmd_check(argv: Sequence[str]) -> int:
 
 
 # ---------------------------------------------------------------------------
+
+
+def payload_str(payload: dict, *keys: str) -> str:
+    """Read a nested string out of the hook payload, or "" for anything that is
+    not a string. The host sends strings here; a wrong type is still not a
+    reason to traceback and fail the session, so every field the hooks read
+    goes through this."""
+    node: object = payload
+    for key in keys:
+        if not isinstance(node, dict):
+            return ""
+        node = node.get(key)
+    return node if isinstance(node, str) else ""
 
 
 def read_payload() -> dict:

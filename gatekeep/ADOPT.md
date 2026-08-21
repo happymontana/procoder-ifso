@@ -34,10 +34,12 @@ its output. Do not guess, and do not install anything yet.
    or Makefile target. Name the formatter per language, and its version.
 2. **Does `gatekeep.py`'s table agree?** The table wires exactly one tool per
    language: `gofmt`, `ruff format`, `prettier`, `rustfmt`, `clang-format`,
-   `shfmt`, `google-java-format`, `ktfmt`, `swiftformat`, `dart format`,
-   `csharpier`. Any disagreement is a bug waiting to happen — a project on
-   **black** or **biome** will have every Python or JS file reported
-   unformatted forever. List every disagreement.
+   `shfmt`, `google-java-format`, `ktfmt`, `swiftformat`, `csharpier`. Any
+   disagreement is a bug waiting to happen — a project on **black** or
+   **biome** will have every Python or JS file reported unformatted forever.
+   Ruby and Dart are deliberately unwired (see `UNWIRED`); everything else
+   not in the table is silently `out of scope`. List every disagreement, and
+   say which of this project's languages get no formatting check at all.
 3. **Does this repository commit anything that `JUNK_DIRS` would flag?** This
    is the most likely source of a broken install. Run:
 
@@ -52,37 +54,67 @@ its output. Do not guess, and do not install anything yet.
 
 4. **Are any tracked files over the 5 MB default?**
    `git ls-files -z | xargs -0 -I{} du -k {} 2>/dev/null | sort -rn | head`
-5. **Is this a monorepo with per-package `node_modules`?** `resolve_tool`
+   Then: **is git LFS in use?** (`git lfs ls-files | head`, or a
+   `filter=lfs` line in `.gitattributes`). The size check reads the file on
+   disk, so an LFS pointer stub is a few hundred bytes and a multi-gigabyte
+   asset sails past the limit unflagged. Say whether that applies here.
+5. **What line endings does this repository use?** Check `.gitattributes`
+   for `text`/`eol=` rules and `git config core.autocrlf`, then:
+
+   ```sh
+   git ls-files -z --eol | tr '\0' '\n' | grep -c 'w/crlf' || true
+   ```
+
+   Every formatter in the table emits LF. gatekeep reports a formatted-but-
+   CRLF file as its own non-blocking finding rather than as "unformatted",
+   so this will not block commits — but on a CRLF checkout it fires for
+   every file of every wired language at once, which is a lot of noise.
+   If that count is non-zero, say what you propose: fix the checkout, or
+   add `skip_paths` entries, or accept the noise.
+
+6. **Is `.git` a directory here?** `ls -ld .git`. In a linked worktree or a
+   submodule it is a _file_ pointing elsewhere, and the literal path
+   `.git/hooks` does not exist — the hook install in phase 2 must use
+   `git rev-parse --git-path hooks` instead. Report which case this is.
+7. **Is this a monorepo with per-package `node_modules`?** `resolve_tool`
    looks only at `<repo-root>/node_modules/.bin`. If the prettier this project
    uses lives in `packages/*/node_modules/.bin`, local resolution will miss it
    and fall through to `PATH` — which may be a different version, or absent.
    Say which it is here.
-6. **What Python 3 is available, and how is it spelled?** The hook command in
+8. **What Python 3 is available, and how is it spelled?** The hook command in
    `settings.snippet.json` is literally `python3`. On Windows via Git Bash
    that is often `python` or `py`. Report `python3 --version` and adjust the
    command if needed.
-7. **Is there already a `.claude/settings.json` with a `hooks` block, and is
-   there already a `.git/hooks/pre-commit`?** husky, lefthook and the
+9. **Is there already a `.claude/settings.json` with a `hooks` block, and is
+   there already a `pre-commit` hook?** husky, lefthook and the
    `pre-commit` framework all own that path. You must merge, never replace.
-8. **Does the project already auto-format on commit** (lint-staged, husky +
-   `prettier --write`, `pre-commit` with a formatter hook)? If so, gatekeep's
-   read-only "this is unformatted" verdict and that tool's write-in-place
-   behaviour will fight each other on every commit. Recommend one or the
-   other; do not run both.
-9. **What does CI pin?** If CI installs prettier 3.9 and this machine has
-   3.8, the gate and CI will disagree about the same file. Note the versions
-   and whether they match.
+10. **Does the project already auto-format on commit** (lint-staged, husky +
+    `prettier --write`, `pre-commit` with a formatter hook)? If so, gatekeep's
+    read-only "this is unformatted" verdict and that tool's write-in-place
+    behaviour will fight each other on every commit. Recommend one or the
+    other; do not run both.
+11. **What does CI pin?** If CI installs prettier 3.9 and this machine has
+    3.8, the gate and CI will disagree about the same file. Note the versions
+    and whether they match.
 
 Stop and report phase 1 as a table before continuing. If anything in items
-2, 3, or 8 came back positive, say what you propose to change and wait for me
-to agree.
+2, 3, 5, or 10 came back positive, say what you propose to change and wait
+for me to agree.
 
 ## Phase 2 — Install, adapted
 
-1. Copy `gatekeep.py` and `pre-commit` into `.claude/hooks/`.
-2. Merge `settings.snippet.json` into `.claude/settings.json`. If a `hooks`
-   block exists, **append to the matcher arrays** — do not overwrite them.
-   Show me the before and after of that file.
+1. Copy `gatekeep.py` and `pre-commit` into `.claude/hooks/` **with `cp`**,
+   then `chmod +x` both. Do not materialise them by writing file contents —
+   git silently skips a `pre-commit` hook that is not executable, so a hook
+   created without the mode bit looks installed and never runs. Show
+   `ls -l .claude/hooks/` afterwards.
+2. Merge `settings.snippet.json` into `.claude/settings.json`. The shape is
+   `hooks.PostToolUse` / `hooks.PreToolUse`, each an **array of
+   `{matcher, hooks}` groups** — `matcher` itself is a string, not a list.
+   So: if no group for that event exists, append the whole group; if a group
+   with an equivalent matcher already exists, append to that group's inner
+   `hooks` array. Never replace an existing array. Show me the before and
+   after of the whole file.
 3. Apply the table changes phase 1 identified. Edit `BY_EXTENSION`,
    `JUNK_DIRS`, and the `Formatter` entries to match what this project
    actually uses. Every change gets a comment saying why, in the style of the
@@ -97,22 +129,42 @@ to agree.
      directories.
    - `local_bin_first` — `false` if anyone here works in clones they did not
      write; `true` otherwise.
-5. Only if there is no existing pre-commit hook:
-   `ln -sf ../../.claude/hooks/pre-commit .git/hooks/pre-commit`. If one
-   exists, propose chaining instead and show me the chained script — do not
-   install it unilaterally.
+5. Only if phase 1 item 9 found no existing pre-commit hook:
+
+   ```sh
+   ln -sf "$(pwd)/.claude/hooks/pre-commit" \
+     "$(git rev-parse --git-path hooks)/pre-commit"
+   ```
+
+   Use `git rev-parse --git-path`, not a literal `.git/hooks` — that path
+   does not exist in a worktree or submodule. If a hook already exists,
+   propose chaining and show me the chained script; do not install it
+   unilaterally.
+
 6. Add the `CLAUDE.snippet.md` block to `CLAUDE.md`, adjusted to this
    project's language and existing conventions. Do not duplicate a rule the
    file already states.
+7. Propose — do not add without asking — a CI step running
+   `python3 .claude/hooks/gatekeep.py check $(git ls-files)`. Neither hook
+   covers a `--no-verify` commit, a commit made outside an agent session, or
+   a push from another machine; CI is the only place the gate holds for
+   everyone.
 
 ## Phase 3 — Prove it, don't assert it
 
 Run every one of these and paste the actual output. A step you describe
 without running is a step that did not happen.
 
-1. `python3 .claude/hooks/gatekeep.py check` on the **clean** tree. Expected:
-   exit 0, no blocking findings. If it blocks on a clean tree, phase 1 missed
-   something — go back, do not adjust the test.
+1. The real baseline: `python3 .claude/hooks/gatekeep.py check $(git ls-files)`
+   over the whole tracked tree. Expected: exit 0, no blocking findings.
+
+   Do **not** substitute bare `check` here. Bare `check` looks at what
+   changed against HEAD, so on an untouched clone it prints "nothing to
+   check" and exits 0 having judged nothing — a green light that proves
+   nothing at all. If the full-tree run blocks, phase 1 missed something:
+   go back and fix the table or the config, do not weaken this step.
+   (On a very large repo, scope it: `check $(git ls-files 'src/**')`.)
+
 2. The write hook returns the fix and does not touch the file. Take a real
    source file, copy it to a scratch path, mangle its formatting, record
    `sha256sum`, pipe a `PostToolUse` payload naming it into `post-write`, and
@@ -124,11 +176,17 @@ without running is a step that did not happen.
    command is `ls -la` into `pre-bash`, and show that stdout is empty.
 5. A clean commit still goes through. In the scratch clone, commit something
    trivial and well-formatted, and show exit 0.
-6. Time it. `time python3 .claude/hooks/gatekeep.py check --staged` on a
+6. The **installed git hook** actually fires — this is a different mechanism
+   from step 3, which tested the Claude Code hook. In the scratch clone,
+   install the hook the same way phase 2 did, stage a file with a conflict
+   marker, run a real `git commit`, and show it refused with gatekeep's
+   output. Then confirm `git commit --no-verify` gets through, so everyone
+   knows the bypass exists.
+7. Time it. `time python3 .claude/hooks/gatekeep.py check --staged` on a
    realistically sized change set — 20+ files. The gate runs on every
    `git commit`, so if this takes more than a couple of seconds, say so and
    propose what to cut.
-7. `python3 -m unittest discover -s .claude/hooks -t .claude/hooks` if you
+8. `python3 -m unittest discover -s .claude/hooks -t .claude/hooks` if you
    copied the tests too.
 
 ## Things to weigh, and say out loud
@@ -152,6 +210,11 @@ without running is a step that did not happen.
   Claude Code on the web, which appends that trailer by design.
 - **Ruby has no formatter wired**, on purpose. If this is a Ruby project, that
   gap is yours to fill or to accept as a named hole.
+- **Only ten languages are wired at all.** Everything else is reported
+  `out of scope` and genuinely unchecked — the summary line counts it, so
+  read that number rather than assuming coverage.
+- **The size check reads the working file**, so a git LFS pointer passes it
+  whatever the real asset weighs.
 
 ## Do not
 

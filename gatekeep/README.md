@@ -3,9 +3,10 @@
 The two hook mechanics worth keeping from [procoder](https://github.com/azrtydxb/procoder),
 without the binary, the marketplace plugin, or the 14 tools it wants installed.
 
-One Python file, no dependencies, ~940 lines including the comments and the
-formatter table. It drives whatever formatters your project already pins and
-adds nothing to your runtime.
+One Python file, no dependencies beyond a Python 3 interpreter. It drives
+whatever formatters your project already pins and adds nothing to your
+runtime. Tested on Python 3.11; nothing in it uses syntax or stdlib newer
+than 3.8, though no 3.8 interpreter was available to prove that by running.
 
 ## What it does
 
@@ -45,7 +46,13 @@ Into any project, from this directory:
 ```sh
 mkdir -p /path/to/project/.claude/hooks
 cp gatekeep.py pre-commit /path/to/project/.claude/hooks/
+chmod +x /path/to/project/.claude/hooks/gatekeep.py \
+  /path/to/project/.claude/hooks/pre-commit
 ```
+
+The `chmod` matters: git silently skips a `pre-commit` hook that is not
+executable, so a hook installed by anything that does not preserve the mode
+looks present and never runs.
 
 Merge `settings.snippet.json` into the project's `.claude/settings.json`
 (create it if absent — if you already have a `hooks` block, merge the arrays
@@ -55,8 +62,13 @@ Optionally, so the gate also holds when no agent is involved:
 
 ```sh
 cd /path/to/project
-ln -sf ../../.claude/hooks/pre-commit .git/hooks/pre-commit
+ln -sf "$(pwd)/.claude/hooks/pre-commit" \
+  "$(git rev-parse --git-path hooks)/pre-commit"
 ```
+
+`git rev-parse --git-path` rather than a literal `.git/hooks`: in a linked
+worktree or a submodule, `.git` is a _file_ pointing elsewhere, and the
+literal path does not exist.
 
 And paste `CLAUDE.snippet.md` into the project's `CLAUDE.md`.
 
@@ -108,15 +120,28 @@ One canonical formatter per language, project config always wins:
 | Java                                               | `google-java-format` |
 | Kotlin                                             | `ktfmt`              |
 | Swift                                              | `swiftformat`        |
-| Dart                                               | `dart format`        |
 | C#                                                 | `csharpier`          |
 
-Two named gaps, because a half-wired formatter that silently does nothing is
+Those ten tools are the whole of the formatting coverage. Anything not in the
+table is reported `out of scope` and counted in the summary — PHP, Lua, Elixir,
+Zig and the rest simply fall through, unchecked and not pretending otherwise.
+
+Four named gaps, because a half-wired formatter that silently does nothing is
 worse than a hole you can see:
 
-- **Ruby** — `rubocop` has no clean source-to-stdout mode. Not wired.
+- **Ruby** — `rubocop` has no clean source-to-stdout mode. Not wired, and
+  listed in `UNWIRED` so it reports rather than falling through in silence.
+- **Dart** — `dart format --output show` appends `Formatted 1 file …` to
+  stdout after the source, so no `.dart` file can ever compare equal and the
+  "formatted result" handed back ends in a line that is not code. Unwired
+  until someone verifies a clean invocation.
 - **Rust** — `rustfmt` on stdin does not read `Cargo.toml`, so it formats at
   the default edition. Set `edition` in `rustfmt.toml`, which it does read.
+- **CRLF checkouts** — every wired formatter emits LF, so a file with CRLF
+  endings differs from its formatted form even when the code is fine. That is
+  reported as its own non-blocking finding naming the checkout as the fix,
+  never as "unformatted" — otherwise a Windows clone sees every file of every
+  wired language flagged forever.
 
 Secrets are delegated to `gitleaks` when it is on `PATH`, and reported as NOT
 CHECKED when it is not. The verdict comes from its JSON report, never from
@@ -124,24 +149,42 @@ its exit code — gitleaks exits non-zero both when it finds a secret and when
 it fails to run, and reporting "possible secret" because a flag was wrong is
 exactly the false confidence this is meant to avoid.
 
+## The half the hooks cannot cover
+
+`git commit --no-verify` skips the git hook by design, the PreToolUse hook
+only fires for commits an agent makes through its own Bash tool, and neither
+sees a commit pushed from another machine. If the gate is meant to hold for
+everyone, run it in CI too, against the tracked tree rather than the diff:
+
+```sh
+python3 .claude/hooks/gatekeep.py check $(git ls-files)
+```
+
+That is also the only invocation that judges the whole repository. Bare
+`check` looks at what changed against HEAD, so on a freshly cloned, untouched
+tree it correctly reports "nothing to check" — which is not the same as
+"everything is clean".
+
 ## Tests
 
 ```sh
 python3 -m unittest discover -s gatekeep -t gatekeep -v
 ```
 
-30 tests, stdlib only. Tests that need a formatter skip cleanly when it is
+56 tests, stdlib only. Tests that need a formatter skip cleanly when it is
 absent. The ones that matter are the silent-failure cases: a gate that passes
 a dirty tree, a hook that writes to a file it promised not to touch, a
 missing tool counted as clean.
 
 ## What this deliberately leaves behind
 
-procoder is ~14,700 non-test lines. This is the ~10% that carries the value
-for a project that already has formatters and CI. Not taken:
+procoder is ~14,700 lines of non-test, non-comment Go (~18,900 counting
+comments). This is the ~10% that carries the value for a project that already
+has formatters and CI. Not taken:
 
-- the spec → plan → backlog → epic → story → sprint → retro chain (3,519
-  lines — a project-management system in markdown, in your repo)
+- the spec → plan → backlog → epic → story → sprint → retro chain (1,634
+  lines on the same measure — a project-management system in markdown, in
+  your repo)
 - the code index (needs ctags + scip + scip-go + gopls to approximate what
   Grep and your LSP already do)
 - doc-drift, mermaid rendering and link checking (belongs in CI, needs `mmdc`

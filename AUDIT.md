@@ -50,11 +50,14 @@ Supporting facts:
 
 Verified by executing the hooks against a scratch repository.
 
-**It does not modify your code.** Every write path in the codebase was
-enumerated (`os.WriteFile`, `os.Create`, `os.OpenFile`): they target
-`.procoder/**`, `os.MkdirTemp` scratch dirs, or nothing else. The
-PostToolUse hook was run against an unformatted `main.go` and returned the
-gofmt output as agent context with the file's digest unchanged.
+**It does not modify your repository's files.** Every write path in the
+codebase was enumerated (`os.WriteFile`, `os.Create`, `os.OpenFile`): they
+target `.procoder/**` or an `os.MkdirTemp` scratch dir. The one write outside
+that is `self-upgrade`, which renames a verified download over the running
+binary's own install path (`internal/releases/upgrade.go:341`) — its own
+file, never yours, and only after an interactive yes. The PostToolUse hook
+was run against an unformatted `main.go` and returned the gofmt output as
+agent context with the file's digest unchanged.
 
 **The commit gate works as advertised.** `hook pre-tool-use` inspects only
 `git commit`; a plain `ls -la` passes through with no output at all. A
@@ -129,11 +132,14 @@ it.
 ### F3 — the gate is fail-closed on missing tools (low, high friction)
 
 "Unchecked is never clean" is a design principle, and it means a missing
-tool is a _blocking_ finding. On a fresh machine, `gitleaks is not
-installed` alone denies every commit. `procoder doctor` on this
-repository reports 14 missing tools out of 17. Adoption therefore
-requires either `procoder init` up front or a deliberate
-`commit_gate = "report"` while you install.
+tool is a _blocking_ finding (`internal/security/security.go:73`). On a fresh
+machine, `gitleaks is not installed` alone denies every commit — that part is
+machine-independent, and it is the finding. The count is not: `procoder
+doctor` reported 14 of 17 tools missing on the container this audit ran on,
+and a differently provisioned machine reports a different number, so read the
+ratio as an illustration rather than a measurement. Adoption requires either
+`procoder init` up front or a deliberate `commit_gate = "report"` while you
+install.
 
 ### F4 — Windows ARM64 resolves to a binary that is not shipped (low)
 
@@ -161,13 +167,17 @@ nothing pins your laptop.
 
 ## 4. Provenance
 
-- Upstream `azrtydxb/procoder`: 71 stars, 5 forks, Apache-2.0, not
-  archived, ~393 commits.
+- Upstream `azrtydxb/procoder`: Apache-2.0, not archived, 5 forks, ~393
+  commits. Its star count read 71 early on the audit date and 95 later the
+  same day — every popularity figure here is a snapshot of one fast-moving
+  week rather than a measurement, and none of them was load-bearing for the
+  verdict.
 - **Single maintainer.** 49 of the 50 commits in this clone are by
   Pascal Watteel; one is by a drive-by contributor.
 - **The project is four days old.** `CHANGELOG.md` runs from 0.1.0 on
-  2026-08-17 to 1.1.0 on 2026-08-21 — 50 releases in five days. The 1.x
-  version number reflects a completed feature scope, not field time.
+  2026-08-17 to 1.1.0 on 2026-08-21 — 50 releases across five calendar
+  days. The 1.x version number reflects a completed feature scope, not
+  field time.
 
 The engineering is unusually careful for its age: honest failure modes
 throughout, "could not check" never rendered as "clean", consent before
@@ -205,7 +215,8 @@ diff <(echo "$before") dist/SHA256SUMS && echo "binaries match source"
 
 Verified by execution, not by reading: five cross-platform reproducible
 builds compared against `dist/SHA256SUMS`; the full Go suite as root and
-as an unprivileged user; `doctor`, `audit`, `check`, `version`, and both
+as an unprivileged user (via `setpriv`, which is what separates the four
+root-only failures in F5 from real defects); `doctor`, `audit`, `check`, `version`, and both
 hook entry points run against a scratch repository with a planted
 conflict marker, junk file and secret; enumeration of every `net/http`
 call site, every `exec.Command` site, every file-write site and every
