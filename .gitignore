@@ -9,3 +9,6 @@ docs/changelog.md
 *.test
 .procoder/index/
 .procoder/state/
+
+# Python bytecode (gatekeep/ is a Python tool)
+__pycache__/
