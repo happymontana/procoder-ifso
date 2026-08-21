@@ -1,0 +1,9 @@
+#!/bin/sh
+# gatekeep — the same gate, for commits no agent is making.
+#
+# Install:  ln -sf ../../.claude/hooks/pre-commit .git/hooks/pre-commit
+#
+# A symlink rather than a copy so the hook cannot drift from the version in
+# the tree. `git commit --no-verify` skips it, which is the documented way
+# past a gate you have decided to override.
+exec python3 "$(git rev-parse --show-toplevel)/.claude/hooks/gatekeep.py" check --staged
